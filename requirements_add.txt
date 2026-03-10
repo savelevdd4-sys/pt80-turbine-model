@@ -1,0 +1,28 @@
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "🏭 ЦВД", 
+    "⚙️ ЦСНД", 
+    "🌊 Конденсатор", 
+    "🔄 Регенерация",
+    "📊 Все параметры",
+    "✅ Проверка",
+    "📋 Схема с параметрами"  # Новая вкладка
+])
+
+# НОВАЯ ВКЛАДКА 7: СХЕМА С ПАРАМЕТРАМИ 
+with tab7:
+    st.markdown('<div class="cylinder-badge">📋 Принципиальная схема с параметрами</div>', 
+                unsafe_allow_html=True)
+    
+    # Создаем схему с текущими параметрами
+    from scheme_with_params import create_interactive_scheme
+    
+    fig_scheme = create_interactive_scheme(results)
+    st.plotly_chart(fig_scheme, use_container_width=True)
+    
+    # Кнопка для сохранения схемы
+    if st.button("📸 Сохранить схему как PNG"):
+        try:
+            fig_scheme.write_image("turbine_scheme.png", width=1400, height=900)
+            st.success("✅ Схема сохранена как 'turbine_scheme.png'")
+        except Exception as e:
+            st.warning(f"Не удалось сохранить: {e}. Установите: pip install kaleido")

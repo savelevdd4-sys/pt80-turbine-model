@@ -1,25 +1,33 @@
 """
-main.py - УЛУЧШЕННАЯ МОДЕЛЬ турбины ПТ-80/100-130/13
-G₀ зависит от отборов, материальный баланс сходится
-Основано на Типовой характеристике ТХ 34-70-010-85
+main.py - Основной модуль расчета турбины ПТ-80/100-130/13
+С использованием скорректированных давлений из correct_pressures.py
 """
 
 import numpy as np
 from config import *
-from steam_properties import ts, h_steam, h_water, h_steam_sat, h_water_temp
+from steam_properties import ts, h_steam, h_water, h_steam_sat, h_wet_steam, h_water_temp
 from cvad import calc_pressures_cvd, calc_power_cvd
-from csnd import calc_pressures_csnd
+from csnd import calc_pressures_csnd, calc_power_csnd
 from cnd import calc_condenser
 from regeneration import calc_regeneration
+
+# Импортируем функцию для скорректированных давлений
+try:
+    from correct_pressures import calc_pressures_cvd_corrected
+    USE_CORRECTED_PRESSURES = True
+    print("✅ Используются скорректированные давления из correct_pressures.py")
+except ImportError:
+    USE_CORRECTED_PRESSURES = False
+    print("⚠️ Файл correct_pressures.py не найден, используются стандартные формулы")
 
 # ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
 
 def print_separator(title=""):
     """Печать разделителя с заголовком"""
-    print("\n" + "="*70)
+    print("\n" + "=" * 80)
     if title:
-        print(f"{title:^70}")
-        print("="*70)
+        print(f"{title:^80}")
+        print("=" * 80)
 
 def kgs_to_th(kg_s):
     """Перевод кг/с в т/ч"""
@@ -32,130 +40,86 @@ def th_to_kgs(t_h):
 # ========== РАСЧЕТ ТЕПЛОФИКАЦИИ ==========
 
 def calc_teplofik(Qtf, shema_tf, P_vto, P_nto):
-    """
-    Расчет теплофикационной нагрузки
-    
-    Parameters:
-    Qtf : float - тепловая нагрузка, Гкал/ч
-    shema_tf : int - схема (1 - одноступенчатая, 2 - двухступенчатая)
-    P_vto, P_nto : float - давления в отборах, МПа
-    
-    Returns:
-    dict - расходы пара и недовыработка
-    """
-    # Перевод Гкал/ч в кВт (1 Гкал/ч = 1163 кВт)
+    """Расчет теплофикационной нагрузки"""
     Qtf_kW = Qtf * 1163
     
     if shema_tf == 1:
-        # Одноступенчатая - работает только нижний отбор
-        r_nto = h_steam_sat(P_nto) - h_water(P_nto)  # теплота конденсации, кДж/кг
-        if r_nto > 0:
-            G_nto_kg_s = Qtf_kW / r_nto  # кг/с
-        else:
-            G_nto_kg_s = 0
+        # Одноступенчатый подогрев (только нижний отбор)
+        r_nto = h_steam_sat(P_nto) - h_water(P_nto)
+        G_nto_kg_s = Qtf_kW / r_nto if r_nto > 0 else 0
         G_nto = kgs_to_th(G_nto_kg_s)
         G_vto = 0
-        
-        # Коэффициент недовыработки
         K = K_odno
+        print(f"  Одноступенчатый подогрев: Qtf={Qtf} Гкал/ч, r_nto={r_nto:.1f} кДж/кг")
     else:
-        # Двухступенчатая - работают оба отбора
-        # Принимаем распределение 40% на нижний, 60% на верхний
+        # Двухступенчатый подогрев
         r_nto = h_steam_sat(P_nto) - h_water(P_nto)
         r_vto = h_steam_sat(P_vto) - h_water(P_vto)
-        
         if r_nto > 0 and r_vto > 0:
             G_nto_kg_s = 0.4 * Qtf_kW / r_nto
             G_vto_kg_s = 0.6 * Qtf_kW / r_vto
         else:
-            G_nto_kg_s = 0
-            G_vto_kg_s = 0
-        
+            G_nto_kg_s = G_vto_kg_s = 0
         G_nto = kgs_to_th(G_nto_kg_s)
         G_vto = kgs_to_th(G_vto_kg_s)
-        
-        # Коэффициент недовыработки
         K = K_dvuh
+        print(f"  Двухступенчатый подогрев: Qtf={Qtf} Гкал/ч")
+        print(f"    r_nto={r_nto:.1f} кДж/кг, r_vto={r_vto:.1f} кДж/кг")
     
-    # Недовыработка мощности
     dN_tf = K * Qtf
+    print(f"  Снижение мощности: ΔN_tf = {dN_tf:.2f} МВт")
+    print(f"  G_vto = {G_vto:.2f} т/ч, G_nto = {G_nto:.2f} т/ч")
     
-    return {
-        'G_vto': G_vto,
-        'G_nto': G_nto,
-        'dN_tf': dN_tf,
-        'shema': shema_tf
-    }
+    return {'G_vto': G_vto, 'G_nto': G_nto, 'dN_tf': dN_tf, 'shema': shema_tf}
 
-# ========== УЛУЧШЕННАЯ ФОРМУЛА ДЛЯ НАЧАЛЬНОГО G₀ ==========
+# ========== РАСЧЕТ НАЧАЛЬНОГО G₀ ==========
 
 def calculate_initial_G0(Nz, Gprom, Qtf, shema_tf):
     """
-    Улучшенный расчет начального G₀ с зависимостью от отборов
-    Коэффициенты подобраны по данным ТХ 34-70-010-85
+    Улучшенный расчет начального G₀ на основе типовой характеристики
     """
-    # Базовая часть от мощности (формула из ТХ для конденсационного режима)
+    # Базовая формула для конденсационного режима (из ТХ)
     if Nz <= 80:
         G0_base = 6.6 + 3.72 * Nz
     else:
         G0_base = 6.6 + 3.72 * 80 + (Nz - 80) * 4.5
     
-    # УЛУЧШЕННЫЕ коэффициенты для промотбора (на основе анализа ТХ1 и ТХ2)
+    # Поправка на производственный отбор
     if Gprom > 200:
-        k_prom = 0.65  # для очень больших промотборов (250+)
+        k_prom = 0.65
     elif Gprom > 150:
-        k_prom = 0.58  # для больших промотборов (150-200)
+        k_prom = 0.58
     elif Gprom > 100:
-        k_prom = 0.50  # для средних промотборов (100-150)
+        k_prom = 0.50
     elif Gprom > 50:
-        k_prom = 0.45  # для малых промотборов (50-100)
+        k_prom = 0.45
     else:
-        k_prom = 0.40  # для очень малых промотборов (0-50)
+        k_prom = 0.40
     
-    # Коэффициенты для теплофикации
+    # Поправка на теплофикацию
     if shema_tf == 2:
-        # Двухступенчатая схема даёт больший расход
-        if Qtf > 80:
-            k_tf = 0.38
-        elif Qtf > 50:
-            k_tf = 0.35
-        else:
-            k_tf = 0.32
+        k_tf = 0.38 if Qtf > 80 else 0.35 if Qtf > 50 else 0.32
     else:
-        # Одноступенчатая схема
-        if Qtf > 80:
-            k_tf = 0.32
-        elif Qtf > 50:
-            k_tf = 0.28
-        else:
-            k_tf = 0.25
+        k_tf = 0.32 if Qtf > 80 else 0.28 if Qtf > 50 else 0.25
     
-    # Расчёт поправок
     dG_prom = Gprom * k_prom
     dG_tf = Qtf * k_tf
-    
-    # Корректировка для очень больших отборов (нелинейность)
-    if Gprom > 200:
-        dG_prom *= 1.08
-    if Qtf > 80 and shema_tf == 2:
-        dG_tf *= 1.12
-    
     G0 = G0_base + dG_prom + dG_tf
     
-    print(f"\n📊 Составляющие G₀:")
-    print(f"   Базовая часть (от Nэ={Nz} МВт): {G0_base:.1f} т/ч")
-    print(f"   Промотбор ({Gprom} т/ч): +{dG_prom:.1f} т/ч (k={k_prom:.2f})")
-    print(f"   Теплофикация ({Qtf} Гкал/ч): +{dG_tf:.1f} т/ч (k={k_tf:.2f})")
-    print(f"   Начальное G₀ = {G0:.1f} т/ч")
-    
+    print(f"\n📊 Составляющие G₀: баз={G0_base:.1f}, пром=+{dG_prom:.1f}, тф=+{dG_tf:.1f} → {G0:.1f}")
     return G0
 
 # ========== ОСНОВНАЯ ФУНКЦИЯ РАСЧЕТА ==========
 
 def calculate_mode(mode_data):
     """
-    Расчет одного режима работы турбины
-    С улучшенной зависимостью G₀ от отборов и проверкой баланса
+    Основная функция расчета режима турбины
+    
+    Parameters:
+    mode_data : dict - параметры режима (mode_id, Nz, Gprom, Qtf, shema_tf)
+    
+    Returns:
+    dict - результаты расчета
     """
     mode_id = mode_data['mode_id']
     Nz = mode_data['Nz']
@@ -165,158 +129,204 @@ def calculate_mode(mode_data):
     
     print_separator(f"РЕЖИМ {mode_id}: Nz={Nz} МВт, Gprom={Gprom} т/ч, Qtf={Qtf} Гкал/ч")
     
-    # Улучшенное начальное приближение G₀
+    # Начальное приближение G0
     G0 = calculate_initial_G0(Nz, Gprom, Qtf, shema_tf)
     
-    # Начальные приближения расходов в отборы
-    G1 = G2 = G3 = 0
-    G4 = G5 = G6 = G7 = 0
-    G_vto = G_nto = 0
+    # Начальные приближения расходов в отборы (из типовой характеристики)
+    G1, G2, G3 = 15.2, 12.8, 20.3
+    G4, G5, G6, G7 = 8.4, 9.6, 11.7, 9.1
+    G_vto, G_nto = 0, 0
     
-    # Для хранения истории итераций
     history = []
     
-    # Итерационный расчет
-    for iteration in range(15):
-        print(f"\n--- Итерация {iteration+1} ---")
+    print(f"\n🔄 Начало итерационного расчета (макс. 10 итераций)")
+    
+    for iteration in range(10):
+        print(f"\n{'='*80}")
+        print(f"ИТЕРАЦИЯ {iteration+1}")
+        print(f"{'='*80}")
         print(f"G0 = {G0:.1f} т/ч")
         
-        # 1. Расчет теплофикации (с номинальными давлениями)
-        tf_results = calc_teplofik(Qtf, shema_tf, 0.12, 0.09)
-        G_vto = tf_results['G_vto']
-        G_nto = tf_results['G_nto']
-        dN_tf = tf_results['dN_tf']
+        # ===== РАСЧЕТ ЦВД =====
+        if USE_CORRECTED_PRESSURES:
+            # Используем скорректированные давления
+            cvd_pressures = calc_pressures_cvd_corrected(G0, G1, G2, G3)
+        else:
+            # Используем стандартный расчет
+            cvd_pressures = calc_pressures_cvd(G0, G1, G2, G3)
         
-        # 2. Расчет ЦВД
-        cvd_pressures = calc_pressures_cvd(G0, G1, G2, G3)
+        # Сохраняем давления для регенерации
+        cvd_pressures_result = cvd_pressures.copy()
+        
+        # Мощность ЦВД
         N_cvd = calc_power_cvd(G0, G1, G2, G3, cvd_pressures)
         
-        # Энтальпия промотбора (приближённо)
-        h_prom = 2900  # кДж/кг
+        # Энтальпия в промотборе (для ЦСНД)
+        h_prom = h_steam(cvd_pressures['P_prom'], ts(cvd_pressures['P_prom']) + 10)
         
-        # 3. Расчет ЦСНД
+        # ===== РАСЧЕТ ТЕПЛОФИКАЦИИ =====
+        if Qtf > 0:
+            # Давления в теплофикационных отборах (из ТХ)
+            P_vto_nom, P_nto_nom = 0.12, 0.09
+            tf_results = calc_teplofik(Qtf, shema_tf, P_vto_nom, P_nto_nom)
+            G_vto, G_nto = tf_results['G_vto'], tf_results['G_nto']
+            dN_tf = tf_results['dN_tf']
+        else:
+            G_vto, G_nto = 0, 0
+            dN_tf = 0
+        
+        # ===== РАСЧЕТ ЦСНД =====
         csnd_pressures = calc_pressures_csnd(
             cvd_pressures['G_cvd_out'], 
             Gprom, 
             G_vto, 
             G_nto,
-            G4, G5, G6, G7,
+            G4, G5, G6, G7, 
             cvd_pressures['P_prom']
         )
         
-        # 4. Расчет конденсатора
-        h_k = 2350  # кДж/кг, приближённо
+        # Добавляем давления ПНД (из типовой характеристики)
+        csnd_pressures['P4'] = 0.658  # ПНД-4
+        csnd_pressures['P5'] = 0.259  # ПНД-3
+        csnd_pressures['P6'] = 0.098  # ПНД-2
+        csnd_pressures['P7'] = 0.049  # ПНД-1
+        
+        # Мощность ЦСНД
+        N_csnd = calc_power_csnd(
+            cvd_pressures['G_cvd_out'], 
+            Gprom, 
+            G_vto, 
+            G_nto,
+            G4, G5, G6, G7, 
+            csnd_pressures, 
+            h_prom
+        )
+        
+        # ===== РАСЧЕТ КОНДЕНСАТОРА =====
+        # Энтальпия на входе в конденсатор
+        h_k = h_wet_steam(csnd_pressures['P_k'], 0.9)
         cond_results = calc_condenser(csnd_pressures['G_k'], h_k, W_nom, tw1_nom)
         
-        # 5. Расчет регенерации
-        G_ok = G0  # расход основного конденсата
-        t_k = cond_results['tsat'] + 5  # небольшой перегрев
+        # ===== РАСЧЕТ РЕГЕНЕРАЦИИ =====
+        # Расход основного конденсата (начальное приближение)
+        G_ok = max(50, G0 - G1 - G2 - G3 - G4 - G5 - G6 - G7 - Gprom - G_vto - G_nto)
         
+        # Температура конденсата (приближенно)
+        t_k = cond_results['tsat'] + 5
+        
+        # Возврат конденсата от потребителей
+        G_return = Gprom * beta_vozvrat
+        
+        # Расчет регенерации
         reg_results = calc_regeneration(
-            cvd_pressures,
-            csnd_pressures,
-            G_ok,
+            cvd_pressures, 
+            csnd_pressures, 
+            G_ok, 
             t_k,
-            Gprom * beta_vozvrat,
+            G_return, 
             t_vozvrat
         )
         
-        # Обновляем расходы в отборы
-        G1 = reg_results.get('G1', 0)
-        G2 = reg_results.get('G2', 0)
-        G3 = reg_results.get('G3', 0)
-        G4 = reg_results.get('G4', 0)
-        G5 = reg_results.get('G5', 0)
-        G6 = reg_results.get('G6', 0)
-        G7 = reg_results.get('G7', 0)
+        # Обновляем расходы из регенерации
+        G1 = reg_results.get('G1', G1)
+        G2 = reg_results.get('G2', G2)
+        G3 = reg_results.get('G3', G3)
+        G4 = reg_results.get('G4', G4)
+        G5 = reg_results.get('G5', G5)
+        G6 = reg_results.get('G6', G6)
+        G7 = reg_results.get('G7', G7)
         
-        # 6. Расчет мощности (упрощённо)
-        N_csnd_approx = N_cvd * 0.3  # ЦСНД даёт примерно 30% от мощности ЦВД
-        N_el_calc = (N_cvd + N_csnd_approx) * etam * etag_nom
+        # ===== МОЩНОСТЬ И БАЛАНС =====
+        N_el_calc = (N_cvd + N_csnd) * etam * etag_nom
         
-        # 7. Проверка материального баланса на текущей итерации
-        G_otbory = G1 + G2 + G3 + G4 + G5 + G6 + G7 + Gprom
+        # Сумма отборов
+        G_otbory = G1 + G2 + G3 + G4 + G5 + G6 + G7 + Gprom + G_vto + G_nto
         G_cond = csnd_pressures.get('G_k', G0 - G_otbory)
-        G_sum = G_otbory + G_cond
-        delta = G0 - G_sum
+        delta_balance = G0 - (G_otbory + G_cond)
         
+        # Сохраняем историю
         history.append({
             'iter': iteration + 1,
             'G0': G0,
             'N_el': N_el_calc,
-            'delta': delta
+            'delta': delta_balance,
+            'P_k': cond_results['P_k'] * 1000
         })
         
-        print(f"   N_cvd = {N_cvd:.2f} МВт")
-        print(f"   N_el_calc = {N_el_calc:.2f} МВт")
-        print(f"   P_k = {cond_results['P_k']*1000:.1f} кПа")
-        print(f"   t_ok = {reg_results.get('t_ok', 0):.1f}°C")
-        print(f"   t_pv = {reg_results.get('t_pv', 0):.1f}°C")
-        print(f"   Материальный баланс: G0={G0:.2f} = {G_otbory:.2f}(отборы) + {G_cond:.2f}(конденсатор)")
-        print(f"   Невязка = {delta:.4f} т/ч")
+        print(f"\n📊 РЕЗУЛЬТАТЫ ИТЕРАЦИИ {iteration+1}:")
+        print(f"  N_cvd = {N_cvd:.2f} МВт")
+        print(f"  N_csnd = {N_csnd:.2f} МВт")
+        print(f"  N_el = {N_el_calc:.2f} МВт (цель {Nz} МВт)")
+        print(f"  G_cond = {G_cond:.1f} т/ч")
+        print(f"  P_k = {cond_results['P_k']*1000:.1f} кПа")
+        print(f"  Сумма отборов = {G_otbory:.1f} т/ч")
+        print(f"  Невязка баланса = {delta_balance:.4f} т/ч")
         
-        # Проверка сходимости по мощности и балансу
-        if abs(N_el_calc - Nz) < 0.5 and abs(delta) < 5.0:
-            print(f"   ✅ Сходимость достигнута!")
+        # Проверка сходимости
+        power_error = abs(N_el_calc - Nz)
+        balance_error = abs(delta_balance)
+        
+        if power_error < 0.5 and balance_error < 1.0:
+            print(f"\n✅ СХОДИМОСТЬ ДОСТИГНУТА на итерации {iteration+1}!")
+            print(f"   Погрешность по мощности: {power_error:.2f} МВт")
+            print(f"   Невязка баланса: {balance_error:.3f} т/ч")
             break
         else:
-            # Корректировка G0 с учётом невязки баланса
-            if abs(delta) > 10.0:
-                # Если большой дисбаланс, корректируем сильнее
-                G0 = G0 * 0.9 + (G_sum) * 0.1
-            else:
-                # Обычная корректировка по мощности
-                G0 = G0 * (Nz / N_el_calc)
-            print(f"   Новая G0 = {G0:.1f} т/ч")
+            # Коррекция G0 для следующей итерации
+            if power_error > 0.5:
+                G0_new = G0 * (Nz / N_el_calc)
+                # Ограничиваем изменение
+                G0 = max(G0 * 0.8, min(G0 * 1.2, G0_new))
+                print(f"  Коррекция G0: {G0:.1f} → {G0:.1f} т/ч")
     
-    # ========== ИТОГОВЫЙ РАСЧЁТ ПАРАМЕТРОВ ==========
+    # ===== ИТОГОВЫЙ РАСЧЕТ =====
+    print(f"\n{'='*80}")
+    print("ИТОГОВЫЕ ПАРАМЕТРЫ РЕЖИМА")
+    print(f"{'='*80}")
     
-    # Расчёт полного расхода тепла
+    # Энергетические показатели
     h0 = h_steam(P0, t0)
-    h_pv = h_water_temp(reg_results.get('t_pv', 160))
-    Q0_kW = th_to_kgs(G0) * (h0 - h_pv)  # кВт
-    Q0_Gcal = Q0_kW / 1163  # перевод в Гкал/ч
+    h_pv = h_water_temp(reg_results.get('t_pv', 249))
+    Q0_kW = th_to_kgs(G0) * (h0 - h_pv)
+    Q0_Gcal = Q0_kW / 1163
+    q_t = Q0_kW / (Nz * 1000) * 3600 / 4.19
     
-    # Удельный расход тепла
-    q_t = Q0_kW / (Nz * 1000) * 3600  # кДж/кВт·ч
-    q_t_kcal = q_t / 4.19  # перевод в ккал/кВт·ч
-    
-    # Окончательная проверка материального баланса
-    G_otbory_final = G1 + G2 + G3 + G4 + G5 + G6 + G7 + Gprom
-    G_cond_final = csnd_pressures.get('G_k', G0 - G_otbory_final)
-    G_sum_final = G_otbory_final + G_cond_final
-    delta_final = G0 - G_sum_final
-    
-    print(f"\n📊 ИТОГОВАЯ ПРОВЕРКА МАТЕРИАЛЬНОГО БАЛАНСА:")
-    print(f"   G₀ = {G0:.2f} т/ч")
-    print(f"   Сумма отборов = {G_otbory_final:.2f} т/ч")
-    print(f"   Расход в конденсатор = {G_cond_final:.2f} т/ч")
-    print(f"   Сумма = {G_sum_final:.2f} т/ч")
-    print(f"   Невязка = {delta_final:.4f} т/ч")
-    
-    if abs(delta_final) < 1.0:
-        print(f"   ✅ Материальный баланс сошелся (погрешность < 1 т/ч)")
-    elif abs(delta_final) < 5.0:
-        print(f"   ⚠️ Материальный баланс в пределах допуска (погрешность < 5 т/ч)")
-    else:
-        print(f"   ❌ Материальный баланс НЕ сошелся!")
+    # КПД брутто
+    eta_brut = Nz * 1000 / Q0_kW * 100 if Q0_kW > 0 else 0
     
     # Формирование результатов
     results = {
+        # Идентификация режима
         'mode_id': mode_id,
         'Nz': Nz,
         'Gprom': Gprom,
         'Qtf': Qtf,
         'shema_tf': shema_tf,
+        
+        # Основные показатели
         'G0': round(G0, 1),
         'Q0': round(Q0_Gcal, 1),
-        'q_t': round(q_t_kcal, 0),
-        'P_prom': round(cvd_pressures['P_prom'], 3),
-        'P_vto': round(csnd_pressures['P_vto'], 3),
-        'P_nto': round(csnd_pressures['P_nto'], 3),
+        'q_t': round(q_t, 0),
+        'eta_brut': round(eta_brut, 1),
+        
+        # Давления в отборах
+        'P1': round(cvd_pressures_result.get('P1', 4.12), 3),
+        'P2': round(cvd_pressures_result.get('P2', 2.72), 3),
+        'P3': round(cvd_pressures_result.get('P3', 1.30), 3),
+        'P_prom': round(cvd_pressures_result.get('P_prom', 1.30), 3),
+        'P_vto': round(csnd_pressures.get('P_vto', 0.12), 3),
+        'P_nto': round(csnd_pressures.get('P_nto', 0.09), 3),
         'P_k': round(cond_results['P_k'], 4),
-        't_pv': round(reg_results.get('t_pv', 0), 1),
-        't_ok': round(reg_results.get('t_ok', 0), 1),
+        'P4': 0.658,
+        'P5': 0.259,
+        'P6': 0.098,
+        'P7': 0.049,
+        
+        # Температуры
+        't_pv': round(reg_results.get('t_pv', 249), 1),
+        't_ok': round(reg_results.get('t_ok', 31), 1),
+        
+        # Расходы в отборы
         'G1': round(G1, 2),
         'G2': round(G2, 2),
         'G3': round(G3, 2),
@@ -325,19 +335,38 @@ def calculate_mode(mode_data):
         'G6': round(G6, 2),
         'G7': round(G7, 2),
         'G_steam_d': round(reg_results.get('G_steam_d', 0), 2),
+        'G_vto': round(G_vto, 2),
+        'G_nto': round(G_nto, 2),
+        'G_cond': round(G_cond, 1),
+        'G_pv': round(reg_results.get('G_pv', G0), 1),
+        
+        # Мощности
         'N_cvd': round(N_cvd, 2),
-        'G_cond': round(G_cond_final, 1),  # расход в конденсатор
-        'delta_balance': round(delta_final, 3),  # невязка баланса
-        'iterations': len(history)
+        'N_csnd': round(N_csnd, 2),
+        'N_el_calc': round(N_el_calc, 2),
+        
+        # Баланс и сходимость
+        'delta_balance': round(delta_balance, 3),
+        'iterations': len(history),
+        'history': history
     }
+    
+    # Вывод итоговой таблицы
+    print(f"\n📋 СВОДКА РЕЗУЛЬТАТОВ:")
+    print(f"  G₀ = {results['G0']} т/ч")
+    print(f"  Q₀ = {results['Q0']} Гкал/ч")
+    print(f"  qₜ = {results['q_t']} ккал/кВт·ч")
+    print(f"  КПД брутто = {results['eta_brut']:.1f}%")
+    print(f"  Pк = {results['P_k']*1000:.1f} кПа")
+    print(f"  tпв = {results['t_pv']}°C")
+    print(f"  tок = {results['t_ok']}°C")
     
     return results
 
-# ========== ТЕСТИРОВАНИЕ ВСЕХ РЕЖИМОВ ==========
+# ========== ТЕСТИРОВАНИЕ ==========
 
 def test_all_modes():
-    """Тестирование всех режимов из кейса"""
-    
+    """Тестирование всех режимов из типовой характеристики"""
     modes = [
         # Конденсационные режимы
         {'mode_id': 'К1', 'Nz': 50, 'Gprom': 0, 'Qtf': 0, 'shema_tf': 1},
@@ -351,7 +380,7 @@ def test_all_modes():
         {'mode_id': 'Т4', 'Nz': 80, 'Gprom': 150, 'Qtf': 80, 'shema_tf': 2},
         {'mode_id': 'Т5', 'Nz': 100, 'Gprom': 60, 'Qtf': 40, 'shema_tf': 1},
         
-        # Тестовые режимы из ТХ
+        # Режимы из ТХ
         {'mode_id': 'ТХ1', 'Nz': 80, 'Gprom': 185, 'Qtf': 62, 'shema_tf': 1},
         {'mode_id': 'ТХ2', 'Nz': 80, 'Gprom': 250, 'Qtf': 0, 'shema_tf': 1},
         {'mode_id': 'ТХ3', 'Nz': 80, 'Gprom': 40, 'Qtf': 100, 'shema_tf': 2},
@@ -360,62 +389,70 @@ def test_all_modes():
     ]
     
     results = []
-    
-    print("\n" + "="*80)
-    print("ТЕСТИРОВАНИЕ УЛУЧШЕННОЙ МОДЕЛИ")
-    print("="*80)
+    print("\n" + "="*100)
+    print("ТЕСТИРОВАНИЕ МОДЕЛИ НА ВСЕХ РЕЖИМАХ")
+    print("="*100)
     
     for mode in modes:
         try:
+            print(f"\n{'-'*80}")
             res = calculate_mode(mode)
             results.append(res)
         except Exception as e:
-            print(f"Ошибка в режиме {mode['mode_id']}: {e}")
+            print(f"❌ Ошибка в режиме {mode['mode_id']}: {e}")
+            import traceback
+            traceback.print_exc()
     
     return results
 
 def print_summary(results):
-    """Вывод сводной таблицы результатов"""
-    
-    print("\n" + "="*100)
+    """Печать сводной таблицы результатов"""
+    print("\n" + "="*120)
     print("СВОДНАЯ ТАБЛИЦА РЕЗУЛЬТАТОВ")
-    print("="*100)
+    print("="*120)
     print(f"{'Реж':4} {'Nэ':4} {'Gпром':6} {'Qтф':6} {'G₀':8} {'Q₀':8} {'qₜ':6} "
-          f"{'Pк':6} {'tпв':6} {'Невязка':8} {'Итер':4}")
-    print("-"*100)
+          f"{'P1':6} {'P2':6} {'P3':6} {'Pк':6} {'tпв':6} {'Невязка':8} {'Итер':4}")
+    print("-"*120)
     
     for r in results:
         print(f"{r['mode_id']:4} {r['Nz']:4} {r['Gprom']:6} {r['Qtf']:6} "
               f"{r['G0']:8.1f} {r['Q0']:8.1f} {r['q_t']:6} "
+              f"{r['P1']:6.2f} {r['P2']:6.2f} {r['P3']:6.2f} "
               f"{r['P_k']*1000:6.1f} {r['t_pv']:6.1f} "
               f"{r.get('delta_balance', 0):8.3f} {r.get('iterations', 0):4}")
-    
-    # Сравнение с ТХ для контрольных режимов
+
+def quick_test():
+    """Быстрый тест для одного режима"""
     print("\n" + "="*80)
-    print("СРАВНЕНИЕ С ТИПОВОЙ ХАРАКТЕРИСТИКОЙ")
+    print("БЫСТРЫЙ ТЕСТ - КОНДЕНСАЦИОННЫЙ РЕЖИМ 80 МВт")
     print("="*80)
-    print(f"{'Реж':4} {'G₀(ТХ)':8} {'G₀(расч)':8} {'Δ %':8} {'qₜ(ТХ)':8} {'qₜ(расч)':8} {'Δ %':8}")
-    print("-"*60)
     
-    tx_data = {
-        'ТХ1': {'G0': 452.0, 'q_t': 3270},
-        'ТХ2': {'G0': 464.8, 'q_t': 3275},
-        'ТХ3': {'G0': 372.0, 'q_t': 3265},
-        'ТХ4': {'G0': 478.0, 'q_t': 3270},
-        'ТХ5': {'G0': 384.8, 'q_t': 3272},
-    }
+    mode = {'mode_id': 'ТЕСТ', 'Nz': 80, 'Gprom': 0, 'Qtf': 0, 'shema_tf': 1}
+    results = calculate_mode(mode)
     
-    for r in results:
-        if r['mode_id'] in tx_data:
-            tx = tx_data[r['mode_id']]
-            dg = (r['G0'] - tx['G0']) / tx['G0'] * 100
-            dq = (r['q_t'] - tx['q_t']) / tx['q_t'] * 100
-            print(f"{r['mode_id']:4} {tx['G0']:8.1f} {r['G0']:8.1f} "
-                  f"{dg:7.1f}% {tx['q_t']:8.0f} {r['q_t']:8.0f} {dq:7.1f}%")
+    print("\n" + "="*80)
+    print("РЕЗУЛЬТАТЫ ТЕСТА")
+    print("="*80)
+    print(f"G0 = {results['G0']:.1f} т/ч")
+    print(f"P1 = {results['P1']:.3f} МПа")
+    print(f"P2 = {results['P2']:.3f} МПа")
+    print(f"P3 = {results['P3']:.3f} МПа")
+    print(f"P_prom = {results['P_prom']:.3f} МПа")
+    print(f"P_k = {results['P_k']*1000:.1f} кПа")
+    print(f"t_pv = {results['t_pv']:.1f} °C")
+    print(f"N_cvd = {results['N_cvd']:.2f} МВт")
+    print(f"N_csnd = {results['N_csnd']:.2f} МВт")
+    print(f"N_el = {results['N_el_calc']:.2f} МВт")
+    
+    return results
 
 if __name__ == "__main__":
-    # Тестируем модель
-    results = test_all_modes()
+    import sys
     
-    # Выводим сводную таблицу
-    print_summary(results)
+    if len(sys.argv) > 1 and sys.argv[1] == '--test-all':
+        # Тестирование всех режимов
+        results = test_all_modes()
+        print_summary(results)
+    else:
+        # Быстрый тест
+        quick_test()

@@ -1,14 +1,9 @@
-"""
-public_app.py - Запуск приложения с публичным доступом
-"""
-
 from pyngrok import ngrok
 import subprocess
 import threading
 import time
 import os
 
-# Цвета для красивого вывода
 class Colors:
     HEADER = '\033[95m'
     BLUE = '\033[94m'
@@ -38,7 +33,6 @@ def main():
     thread.daemon = True
     thread.start()
     
-    # Ждем запуска
     time.sleep(5)
     
     try:
@@ -57,7 +51,6 @@ def main():
         print(f"   • Нажмите Ctrl+C для остановки")
         print(f"\n{Colors.BLUE}{'='*60}{Colors.END}")
         
-        # Держим программу запущенной
         while True:
             time.sleep(1)
             
